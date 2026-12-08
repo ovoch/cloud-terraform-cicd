@@ -1,0 +1,192 @@
+name: Lab5 CI/CD Pipeline with Terraform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-unit-tests:
+    name: "Stage 1: Build & Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Unit Tests
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+        run: pytest tests/test_unit.py -v
+
+      - name: Build check (compile Python bytecode)
+        run: python -m compileall -q .
+
+  staging-and-integration-tests:
+    name: "Stage 2: Staging Deploy & Integration Tests"
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: auth_staging_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5432/auth_staging_db
+      JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+      APP_ENV: staging
+      APP_VERSION: "1.0.0-staging"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Integration Tests against PostgreSQL
+        run: pytest tests/test_integration.py -v
+
+      - name: Start Staging Server & Smoke Test
+        run: |
+          uvicorn main:app --host 0.0.0.0 --port 8000 &
+          SERVER_PID=$!
+          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          echo ""
+          curl --fail http://127.0.0.1:8000/metrics
+          echo ""
+          kill $SERVER_PID
+
+  terraform:
+    name: "Stage 3: Terraform IaC (Plan & Apply)"
+    needs: staging-and-integration-tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -no-color -out=tfplan
+
+      - name: Terraform Apply (main only)
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: terraform apply -auto-approve tfplan
+
+      - name: Smoke Test Terraform Container
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          terraform output
+          docker ps
+          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080 > /dev/null
+          echo "Terraform container smoke test PASSED"
+
+  deploy-production:
+    name: "Stage 4: Deploy Production"
+    needs: terraform
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: prod_user
+          POSTGRES_PASSWORD: prod_password
+          POSTGRES_DB: auth_prod_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Production Docker image & verify container health
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+        run: |
+          TAG="v-sha-${GITHUB_SHA::7}"
+          docker build --build-arg APP_VERSION="${TAG}" -t "lab5-jwt-auth:${TAG}" .
+          docker run -d --name lab5-prod --network host \
+            -e DATABASE_URL="postgresql+asyncpg://prod_user:prod_password@127.0.0.1:5432/auth_prod_db" \
+            -e JWT_SECRET \
+            -e APP_ENV="production" \
+            "lab5-jwt-auth:${TAG}"
+          curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          echo ""
+          curl --fail http://127.0.0.1:8000/metrics
+          echo ""
+          docker stop lab5-prod && docker rm lab5-prod
+          docker save "lab5-jwt-auth:${TAG}" | gzip > "lab5-${TAG}.tar.gz"
+
+      - name: Publish Production Release to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v-sha-${GITHUB_SHA::7}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "lab5-${TAG}.tar.gz" --clobber
+          else
+            gh release create "${TAG}" "lab5-${TAG}.tar.gz" \
+              --title "Release ${TAG}" \
+              --notes "Automated production release for commit ${GITHUB_SHA}"
+          fi
+
+      - name: Trigger Production Webhook (optional)
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+        run: |
+          if [ -n "$DEPLOY_WEBHOOK_URL" ]; then
+            curl -X POST --fail "$DEPLOY_WEBHOOK_URL"
+          else
+            echo "DEPLOY_WEBHOOK_URL is not set, skipping webhook."
+          fi
