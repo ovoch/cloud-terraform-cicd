@@ -110,7 +110,7 @@ cat "${KNOWN_HOSTS}"
 echo "Host key fingerprint (SHA-256):"
 ssh-keygen -l -E sha256 -f "${KNOWN_HOSTS}"
 
-# --- 4. Отзыв доступа ---------------------------------------------------------
+# --- 4. Отзыв доступа -------------------------------------------------------
 section "4. Revoke access (clear authorized_keys)"
 docker exec "${CONTAINER_NAME}" sh -c ': > /root/.ssh/authorized_keys'
 echo "authorized_keys size: $(docker exec "${CONTAINER_NAME}" stat -c %s /root/.ssh/authorized_keys) bytes"
