@@ -1,0 +1,14 @@
+# Оверрайд: приложение отдаёт HTTPS (TLS) на порту 8443 с сертификатом из ./certs
+services:
+  app:
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8443",
+              "--ssl-keyfile", "/certs/server.key", "--ssl-certfile", "/certs/server.crt"]
+    volumes:
+      - ./certs:/certs:ro
+    ports: !override
+      - "8443:8443"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,urllib.request; c=ssl.create_default_context(cafile='/certs/ca.crt'); urllib.request.urlopen('https://localhost:8443/health', context=c)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

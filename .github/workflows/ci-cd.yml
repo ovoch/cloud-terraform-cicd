@@ -84,6 +84,69 @@ jobs:
           echo ""
           kill $SERVER_PID
 
+  security-demo:
+    name: "Security Demo: OpenSSL, X.509 & SSH"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "a) Hybrid encryption: RSA-OAEP + AES-256-GCM (cryptography / OpenSSL 3)"
+        run: |
+          pip install -q cryptography
+          python crypto_demo.py
+
+      - name: "b) X.509: Root CA (EC P-256) + server certificate via openssl CLI"
+        run: |
+          set -euo pipefail
+          openssl version
+          WORK="$(mktemp -d)"
+          cd "$WORK"
+
+          echo "=== Root CA (EC P-256, self-signed) ==="
+          openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+          openssl req -x509 -new -key ca.key -sha256 -days 365 \
+            -subj "/C=RU/O=Lab5 Demo/CN=Lab5 Root CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -out ca.crt
+
+          echo "=== Server key + CSR ==="
+          openssl ecparam -name prime256v1 -genkey -noout -out server.key
+          openssl req -new -key server.key -subj "/C=RU/O=Lab5 Demo/CN=lab5-api" -out server.csr
+
+          cat > server.ext <<'EOF'
+          basicConstraints=CA:FALSE
+          keyUsage=critical,digitalSignature
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:lab5-api,DNS:localhost,IP:127.0.0.1
+          EOF
+
+          echo "=== Sign server certificate with Root CA ==="
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -days 90 -sha256 -extfile server.ext -out server.crt
+
+          echo "=== Verify chain ==="
+          openssl verify -CAfile ca.crt server.crt
+
+          echo "=== Server certificate fields ==="
+          openssl x509 -in server.crt -noout -subject -issuer -serial -dates -fingerprint -sha256
+          openssl x509 -in server.crt -noout -ext subjectAltName,keyUsage,extendedKeyUsage,basicConstraints
+          openssl x509 -in server.crt -noout -text | grep -E "Signature Algorithm|Public Key Algorithm|ASN1 OID|NIST CURVE" | sort -u
+
+          cd - >/dev/null
+          rm -rf "$WORK"
+
+      - name: "c) SSH: ed25519/ecdsa keys, key-based login, TOFU, revocation"
+        run: |
+          sed -i 's/\r$//' ssh_demo.sh
+          bash ssh_demo.sh
+
   terraform:
     name: "Stage 3: Terraform IaC (Plan & Apply)"
     needs: staging-and-integration-tests

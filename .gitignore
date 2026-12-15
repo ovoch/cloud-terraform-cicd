@@ -14,3 +14,10 @@ venv/
 *.tfstate.*
 tfplan
 *.tfvars
+
+# Crypto material (keys / certificates)
+*.key
+*.crt
+certs/
+*.srl
+*.csr
